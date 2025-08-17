@@ -13,8 +13,11 @@ router.post('/', authenticate, async (req, res) => {
       recueil: req.body.recueil,  // L'ID du recueil auquel appartient cette nouvelle
       author: req.user.id
     });
-    const savedNouvelle = await newNouvelle.save();
-    res.status(201).json(savedNouvelle);
+       // On sauvegarde…
+   const savedNouvelle = await newNouvelle.save();
+   // …puis on peuple author.username avant de renvoyer la réponse
+   await savedNouvelle.populate('author', 'username');
+   res.status(201).json(savedNouvelle);
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
