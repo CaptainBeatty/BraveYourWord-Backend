@@ -3,66 +3,142 @@ const express = require('express');
 const nodemailer = require('nodemailer');
 require('dotenv').config();
 
-// ⬇️ Ajouts
-const { contactLimiter } = require('../middleware/rateLimiters.js');
+const { contactLimiter, contactEmailLimiter } = require('../middleware/rateLimiters.js');
 const { sanitizeFields } = require('../middleware/sanitizeHtml.js');
 
 const router = express.Router();
 
-// Transporter Nodemailer
+/* ---------- Sécurité légère spécifique à /contact ---------- */
+// N'accepte que du JSON (évite un POST cross-site <form> classique)
+function jsonOnly(req, res, next) {
+  if (req.method === 'POST' && !req.is('application/json')) {
+    return res.status(415).json({ error: 'Content-Type application/json requis.' });
+  }
+  next();
+}
+
+// Honeypot (champ caché) + délai minimal (anti-bot simple et efficace)
+function antiBot(req, res, next) {
+  const { hp_field, startedAt } = req.body || {};
+  if (hp_field) return res.status(200).json({ ok: true }); // bot attrapé → réponse neutre
+  const t0 = Number(startedAt);
+  if (!t0 || (Date.now() - t0) < 1200) return res.status(200).json({ ok: true }); // trop rapide
+  next();
+}
+
+/* ---------- Validation ---------- */
+const ALLOWED_TYPES = new Set(['contact', 'signalement']);
+const ALLOWED_REASONS = new Set([
+  'apologie_ou_incitations_violence',
+  'pedopornographie',
+  'terrorisme',
+  'diffamation',
+  'atteinte_vie_privee',
+  'contrefacon',
+  'autre_illegal',
+]);
+
+function isEmail(s) {
+  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s);
+}
+
+function isHttpUrl(s) {
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && s.length <= 2000;
+  } catch {
+    return false;
+  }
+}
+
+/* ---------- Mailer ---------- */
 const transporter = nodemailer.createTransport({
   service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
-  },
+  auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
 });
 
-// Vérification de la config mail (log seulement)
 transporter.verify((error) => {
-  if (error) {
-    console.error('Erreur de configuration Nodemailer:', error);
-  } else {
-    console.log('Serveur prêt à envoyer des emails.');
-  }
+  if (error) console.error('Erreur de configuration Nodemailer:', error);
+  else console.log('Serveur prêt à envoyer des emails.');
 });
 
-// POST /api/contact
+/* ---------- Route ---------- */
 router.post(
   '/contact',
-  contactLimiter,                                     // ← rate limit anti-spam
-  sanitizeFields({ name: 'text', email: 'text', message: 'text' }), // ← strip HTML
+  jsonOnly,
+  contactLimiter,          // limite par IP
+  contactEmailLimiter,     // + limite par email
+  antiBot,                 // honeypot + délai minimal
+  sanitizeFields({
+    name: 'text',
+    email: 'text',
+    message: 'text',
+    reportedUrl: 'text',
+    legalReason: 'text',
+    type: 'text',
+    goodFaith: 'text',
+  }),
   async (req, res) => {
     try {
-      const name = (req.body.name || '').trim();
-      const email = (req.body.email || '').toLowerCase().trim();
-      const message = (req.body.message || '').trim();
+      const {
+        type = 'contact',
+        name = '',
+        email = '',
+        message = '',
+        reportedUrl = '',
+        legalReason = '',
+        goodFaith = '',
+      } = req.body;
 
-      if (!name || !email || !message) {
-        return res.status(400).json({ error: 'Tous les champs sont requis.' });
+      // Normalisation
+      const _type = String(type).trim().toLowerCase();
+      const _name = String(name).trim();
+      const _email = String(email).trim().toLowerCase();
+      const _message = String(message).trim();
+      const _url = String(reportedUrl).trim();
+      const _reason = String(legalReason).trim();
+      const _goodFaith = String(goodFaith).toLowerCase() === 'true' || goodFaith === true;
+
+      // Champs communs
+      if (!_email || !isEmail(_email)) return res.status(400).json({ error: 'Email invalide.' });
+      if (_message.length < 10 || _message.length > 2000) {
+        return res.status(400).json({ error: 'Message: entre 10 et 2000 caractères.' });
       }
-      // garde-fous simples
-      if (message.length > 5000) {
-        return res.status(413).json({ error: 'Message trop long.' });
-      }
-      // email très basique (facultatif; tu peux utiliser "validator" si tu veux être plus strict)
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-        return res.status(400).json({ error: 'Email invalide.' });
+      if (!ALLOWED_TYPES.has(_type)) return res.status(400).json({ error: 'Type invalide.' });
+
+      // Spécifique "signalement"
+      let subject = 'Contact';
+      let signalementBlock = '';
+      if (_type === 'signalement') {
+        if (!isHttpUrl(_url)) return res.status(400).json({ error: 'URL de signalement invalide.' });
+        if (!ALLOWED_REASONS.has(_reason)) return res.status(400).json({ error: 'Motif invalide.' });
+        if (!_goodFaith) return res.status(400).json({ error: 'Déclaration de bonne foi requise.' });
+        subject = 'Signalement de contenu';
+        signalementBlock =
+`Type: signalement
+URL signalée: ${_url}
+Motif: ${_reason}
+Bonne foi: ${_goodFaith ? 'oui' : 'non'}
+
+`;
       }
 
-      const mailOptions = {
-        from: process.env.EMAIL_USER,                 // bon pour SPF/DKIM
-        replyTo: `${name} <${email}>`,               // on peut répondre à l’expéditeur réel
+      // Envoi email (From = ton domaine ; Reply-To = expéditeur vérifié)
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
         to: process.env.EMAIL_USER,
-        subject: `Nouvelle demande de contact de ${name}`,
+        replyTo: _name ? `${_name} <${_email}>` : _email,
+        subject,
         text:
-`Vous avez reçu un nouveau message de ${name} (${email}) :
+`De: ${_name || '[anonyme]'} <${_email}>
 
-${message}`,
-      };
+${signalementBlock}Message:
+${_message}
+`,
+      });
 
-      await transporter.sendMail(mailOptions);
-      return res.status(200).json({ message: 'Message envoyé avec succès.' });
+      // Réponse neutre pour ne pas “entraîner” les bots
+      return res.status(200).json({ ok: true });
     } catch (error) {
       console.error("Erreur lors de l'envoi de l'email:", error);
       return res.status(500).json({ error: "Erreur lors de l'envoi de l'email." });

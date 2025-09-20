@@ -85,6 +85,15 @@ const contactLimiter = rateLimit({
   message: { error: 'Trop de messages, réessayez plus tard.' },
 });
 
+const contactEmailLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 5,
+  keyGenerator: (req) => `contactEmail:${(req.body?.email || 'anon').toLowerCase().trim()}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Trop de messages depuis cet email, réessayez plus tard.' },
+});
+
 // UPLOADS
 const uploadLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
@@ -104,5 +113,6 @@ module.exports = {
   createWorkLimiter,
   updateWorkLimiter,
   contactLimiter,
+  contactEmailLimiter,
   uploadLimiter,
 };

@@ -12,7 +12,7 @@ const contactRoutes = require("./routes/contactRoutes");
 const storyRoutes = require('./routes/storyRoutes');
 const nouvelleRoutes = require('./routes/nouvelleRoutes');
 const { apiLimiter } = require('./middleware/rateLimiters.js');
-
+const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 dotenv.config();
 
 const app = express();
@@ -29,7 +29,11 @@ if (
 }
 
 // Middlewares
-app.use(cors());                 // garde CORS simple (tu peux le restreindre plus tard)
+app.use(cors({
+  origin: allowedOrigins.length ? allowedOrigins : false,
+  methods: ['POST','GET','PUT','PATCH','DELETE','OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+}));               // garde CORS simple (tu peux le restreindre plus tard)
 app.use(bodyParser.json());
 app.set('trust proxy', 1);            // si reverse proxy
 app.use('/api', apiLimiter);          // limite globale

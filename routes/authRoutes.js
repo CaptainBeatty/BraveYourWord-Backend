@@ -119,7 +119,7 @@ router.post('/forgot-password', forgotLimiter, async (req, res) => {
       return res.json({ message: 'Si un compte existe, un email de réinitialisation a été envoyé.' });
     }
 
-    const resetToken = jwt.sign({ id: user._id, email: user.email }, RESET_SECRET, { expiresIn: '1h' });
+    const resetToken = jwt.sign({ id: user._id, email: user.email }, RESET_SECRET, { expiresIn: '15m' });
     const resetLink = `${FRONTEND_URL}/reset-password/${resetToken}`;
 
     await transporter.sendMail({
