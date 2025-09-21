@@ -22,7 +22,9 @@ if (
   !process.env.MONGO_URI ||
   !process.env.CLOUDINARY_CLOUD_NAME ||
   !process.env.CLOUDINARY_API_KEY ||
-  !process.env.CLOUDINARY_API_SECRET
+  !process.env.CLOUDINARY_API_SECRET ||
+  !process.env.JWT_SECRET ||
+  !process.env.RESET_SECRET
 ) {
   console.error("Veuillez configurer les variables d'environnement nécessaires dans le fichier .env");
   process.exit(1);
@@ -32,7 +34,8 @@ if (
 app.use(cors({
   origin: allowedOrigins.length ? allowedOrigins : false,
   methods: ['POST','GET','PUT','PATCH','DELETE','OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
+  credentials: true,
 }));               // garde CORS simple (tu peux le restreindre plus tard)
 app.use(bodyParser.json());
 app.set('trust proxy', 1);            // si reverse proxy
