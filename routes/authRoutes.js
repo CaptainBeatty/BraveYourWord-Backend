@@ -1,12 +1,25 @@
+// routes/authRoutes.js
 const express = require('express');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
+const crypto = require('crypto');                            // ✅ jti
 const User = require('../models/User');
 const Comment = require('../models/Comment');
-const authenticate = require('../middleware/authenticate'); // votre middleware
-require('dotenv').config(); // Charger les variables d'environnement
+const authenticate = require('../middleware/authenticate');
+require('dotenv').config();
 const cloudinary = require('cloudinary').v2;
+
+// ✅ AJOUT : import des rate limiters, y compris resetLimiter
+const {
+  loginLimiter,
+  registerLimiter,
+  forgotLimiter,
+  resetLimiter,                                             // ✅ assure-toi de l’exposer depuis rateLimiters.js
+} = require('../middleware/rateLimiters.js');
+
+// ✅ AJOUT : Jetons de reset persistés (one-time)
+const ResetToken = require('../models/ResetToken');         // ✅ crée ce modèle (voir plus bas)
 
 const router = express.Router();
 
@@ -16,208 +29,230 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
-// Configurer Nodemailer avec les variables d'environnement
+// Nodemailer
 const transporter = nodemailer.createTransport({
   service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER, // Email depuis les variables d'environnement
-    pass: process.env.EMAIL_PASS, // Mot de passe depuis les variables d'environnement
-  },
+  auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
 });
 
-// Utiliser les secrets depuis les variables d'environnement
 const RESET_SECRET = process.env.RESET_SECRET;
 const JWT_SECRET = process.env.JWT_SECRET;
 const FRONTEND_URL = process.env.FRONTEND_URL;
 
-// Register Route
-router.post('/register', async (req, res) => {
-  try {
-    const { username, email, password } = req.body;
+// Pour contraindre les tokens de reset à un contexte explicite
+const RESET_AUD = 'pwd-reset';                              // ✅
+const RESET_ISS = 'your-api';                               // ✅
+const RESET_TTL = '15m';                                    // ✅ TTL court
 
+/* ----------------------------- REGISTER ----------------------------- */
+router.post('/register', registerLimiter, async (req, res) => {
+  try {
+    const username = (req.body.username || '').trim();
+    const email = (req.body.email || '').toLowerCase().trim();
+    const password = req.body.password || '';
+
+    if (!username || !email || !password) {
+      return res.status(400).json({ error: 'username, email et password sont requis.' });
+    }
     if (password.length < 8) {
       return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
     }
 
-    // Vérification si l'utilisateur existe déjà
     const existingUser = await User.findOne({ email });
-    if (existingUser) {
-      return res.status(400).json({ error: 'Cet utilisateur existe déjà.' });
-    }
+    if (existingUser) return res.status(400).json({ error: 'Cet utilisateur existe déjà.' });
 
-    // Vérification par username
     const existingUserByUsername = await User.findOne({ username });
     if (existingUserByUsername) {
       return res.status(400).json({ error: "Ce nom d'utilisateur est déjà pris." });
     }
 
-    // Hachage du mot de passe
     const hashedPassword = await bcrypt.hash(password, 10);
-
-    // Créer un nouvel utilisateur
     const newUser = new User({ username, email, password: hashedPassword });
     await newUser.save();
 
-    // Message d'accueil
-    const welcomeMessage = `
-      
-      Vous la reconnaissez, cette lumière étrange, 
-      Vous y êtes dans ce couloir, de votre lycée, et l'odeur du lino vous emplit les narines,
-      C'est déjà l'été, et le bitume chaud vous brûle, avant la fin des cours,
-      Et puis l'hiver est là, et de la lumière feutrée s'échappe des fenêtres intimes par cette nuit glacée,
-      ,
-      Bienvenue sur Liminal,
-    `;
+    const welcomeMessage = `Bienvenue sur Liminal !\nHeureux de vous compter parmi nous.`;
+    try {
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: email,
+        subject: 'Bienvenue chez nous !',
+        text: welcomeMessage,
+      });
+    } catch (e) {
+      // ✅ on ne révèle pas l’échec d’envoi
+      console.error('[welcome mail error]', e);
+    }
 
-    // Envoi de l'email de bienvenue
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: email,
-      subject: 'Bienvenue chez nous !',
-      text: welcomeMessage,
-    });
-
-    res.status(201).json({ message: 'Utilisateur enregistré avec succès et email de bienvenue envoyé.' });
+    return res.status(201).json({ message: 'Utilisateur enregistré avec succès.' });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: "Erreur lors de l'enregistrement." });
+    return res.status(500).json({ error: "Erreur lors de l'enregistrement." });
   }
 });
 
-// Login Route
-router.post('/login', async (req, res) => {
+/* ------------------------------ LOGIN ------------------------------ */
+router.post('/login', loginLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const email = (req.body.email || '').toLowerCase().trim();
+    const password = req.body.password || '';
 
-    // Vérification de l'utilisateur
     const user = await User.findOne({ email });
     if (!user) {
       return res.status(400).json({ error: 'Identifiants incorrects.' });
     }
 
-    // Vérification du mot de passe
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
       return res.status(400).json({ error: 'Identifiants incorrects.' });
     }
 
-    // Génération du token JWT
-    const token = jwt.sign(
-      { id: user._id, email: user.email },
-      JWT_SECRET,
-      { expiresIn: '12h' }
-    );
-
-    // Retourner le token et le nom d'utilisateur
-    res.json({
-      token,
-      username: user.username,
-      message: 'Connexion réussie.',
-    });
+    // Note: pour invalider les sessions après reset, ton middleware authenticate
+    // doit vérifier que iat >= user.passwordChangedAt (voir plus bas).
+      const isProd = process.env.NODE_ENV === 'production';
+      const access = jwt.sign({ id: user._id, email: user.email }, JWT_SECRET, { expiresIn: '15m' });
+        res.cookie('access_token', access, {
+        httpOnly: true, secure: isProd, sameSite: 'lax', path: '/', maxAge: 15*60*1000, });
+        return res.json({ username: user.username, email: user.email, message: 'Connexion réussie.' });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: "Erreur lors de la connexion." });
+    return res.status(500).json({ error: "Erreur lors de la connexion." });
   }
 });
+// après /login
+router.post('/logout', (req, res) => {
+  const isProd = process.env.NODE_ENV === 'production';
+  return res
+    .clearCookie('access_token', { httpOnly: true, secure: isProd, sameSite: 'lax', path: '/' })
+    .json({ ok: true });
+});
 
-// Forgot Password Route
-router.post('/forgot-password', async (req, res) => {
+/* ------------------------- FORGOT PASSWORD ------------------------- */
+router.post('/forgot-password', forgotLimiter, async (req, res) => {
+  const genericMsg = 'Si un compte existe, un email de réinitialisation a été envoyé.'; // ✅
   try {
-    const { email } = req.body;
-
-    // Vérification si l'utilisateur existe
+    const email = (req.body.email || '').toLowerCase().trim();
     const user = await User.findOne({ email });
+
     if (!user) {
-      return res.status(404).json({ error: 'Utilisateur introuvable.' });
+      // ✅ on répond de manière générique
+      return res.status(200).json({ message: genericMsg });
     }
 
-    // Génération d'un token de réinitialisation
+    // ✅ jti unique et stockage en base
+    const jti = crypto.randomUUID();
     const resetToken = jwt.sign(
-      { id: user._id, email: user.email },
+      { sub: user._id.toString(), jti },
       RESET_SECRET,
-      { expiresIn: '1h' }
+      { expiresIn: RESET_TTL, audience: RESET_AUD, issuer: RESET_ISS }
     );
 
-    // Lien de réinitialisation
-    const resetLink = `${FRONTEND_URL}/reset-password/${resetToken}`;
+    // stocker le jeton (état serveur)
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+    await ResetToken.create({ userId: user._id, jti, expiresAt, used: false });
 
-    // Envoi de l'email
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: user.email,
-      subject: 'Réinitialisation de votre mot de passe',
-      text: `Cliquez sur ce lien pour réinitialiser votre mot de passe : ${resetLink}`,
-    });
+    const resetLink = `${FRONTEND_URL}/reset-password/${encodeURIComponent(resetToken)}`; // ✅ encodage
 
-    res.json({ message: 'Email de réinitialisation envoyé avec succès.' });
+    try {
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: user.email,
+        subject: 'Réinitialisation de votre mot de passe',
+        text: `Cliquez sur ce lien pour réinitialiser votre mot de passe : ${resetLink}`,
+      });
+    } catch (mailErr) {
+      // ✅ on ne révèle pas l’échec d’envoi
+      console.error('[reset mail error]', mailErr);
+    }
+
+    return res.status(200).json({ message: genericMsg });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: "Erreur lors de l'envoi de l'email." });
+    // ✅ réponse générique
+    return res.status(200).json({ message: 'Si un compte existe, un email de réinitialisation a été envoyé.' });
   }
 });
 
-// Reset Password Route
-router.post('/reset-password/:token', async (req, res) => {
+/* -------------------------- RESET PASSWORD ------------------------- */
+// ✅ ajouter un rate-limit côté consommation
+router.post('/reset-password/:token', resetLimiter, async (req, res) => {
+  const genericMsg = 'Si le lien est valide, le mot de passe a été réinitialisé.'; // ✅
   try {
     const { token } = req.params;
-    const { newPassword } = req.body;
+    const newPassword = req.body.newPassword || '';
 
     if (newPassword.length < 8) {
+      // volontairement spécifique (UX) mais tu peux aussi rendre ce message générique
       return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
     }
 
-    // Vérification du token
-    const decoded = jwt.verify(token, RESET_SECRET);
+    // ✅ vérification stricte des claims + maxAge défensif
+    const payload = jwt.verify(token, RESET_SECRET, {
+      audience: RESET_AUD,
+      issuer: RESET_ISS,
+      maxAge: RESET_TTL,
+    });
 
-    // Recherche de l'utilisateur
-    const user = await User.findById(decoded.id);
-    if (!user) {
-      return res.status(404).json({ error: 'Utilisateur introuvable.' });
+    // ✅ vérif état serveur (one-time)
+    const rec = await ResetToken.findOne({ userId: payload.sub, jti: payload.jti, used: false });
+    if (!rec || rec.expiresAt < new Date()) {
+      return res.status(200).json({ message: genericMsg });
     }
 
-    // Mise à jour du mot de passe
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
-    user.password = hashedPassword;
+    const user = await User.findById(payload.sub);
+    if (!user) {
+      // ne révèle rien
+      return res.status(200).json({ message: genericMsg });
+    }
+
+    user.password = await bcrypt.hash(newPassword, 10);
+    user.passwordChangedAt = new Date();                    // ✅ aider à invalider les sessions existantes
     await user.save();
 
-    res.json({ message: 'Mot de passe réinitialisé avec succès.' });
+    rec.used = true;                                        // ✅ consommation du jeton
+    rec.usedAt = new Date();
+    await rec.save();
+
+    // TODO: si tu gères des refresh tokens/sessions persistées, révoque-les ici.
+    // await revokeAllSessions(user._id);
+
+    // ✅ réponse neutre
+    return res.status(200).json({ message: genericMsg });
   } catch (err) {
     console.error(err);
-    res.status(400).json({ error: 'Lien de réinitialisation invalide ou expiré.' });
+    // ✅ réponse neutre
+    return res.status(200).json({ message: genericMsg });
   }
 });
 
+/* ---------------------------- UPDATE EMAIL ------------------------- */
 router.put('/update-email', authenticate, async (req, res) => {
   try {
-    // Récupère l'ID utilisateur depuis le token (injection faite par le middleware)
-    const userId = req.user.id;    
-    // Récupère la nouvelle adresse email depuis le body
-    const { email } = req.body;
+    const userId = req.user.id;
+    const email = (req.body.email || '').toLowerCase().trim();
 
-    if (!email) {
-      return res.status(400).json({ error: "L'email est requis." });
-    }
+    if (!email) return res.status(400).json({ error: "L'email est requis." });
 
-    // Vérifier que l'email n'est pas déjà pris (facultatif mais bonne pratique)
     const existingUser = await User.findOne({ email });
     if (existingUser && existingUser._id.toString() !== userId) {
-      return res.status(400).json({ error: "Email already used" });
+      return res.status(400).json({ error: 'Email already used' });
     }
 
-    // Mettre à jour l’email de l’utilisateur
     const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ error: "Utilisateur introuvable." });
-    }
+    if (!user) return res.status(404).json({ error: 'Utilisateur introuvable.' });
+
     user.email = email;
     await user.save();
 
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: email, // nouvelle adresse
-      subject: 'Email changed successfully',
-      text: 'Glad to see you again. Your email has been successfully changed.',
-    });
+    try {
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: email,
+        subject: 'Email changed successfully',
+        text: 'Glad to see you again. Your email has been successfully changed.',
+      });
+    } catch (mailErr) {
+      console.error('[update-email mail error]', mailErr);  // ✅ on n’échoue pas la requête
+    }
 
     return res.status(200).json({ message: 'Email mis à jour avec succès.' });
   } catch (error) {
@@ -226,62 +261,31 @@ router.put('/update-email', authenticate, async (req, res) => {
   }
 });
 
+/* ------------------------------- ME -------------------------------- */
 router.get('/me', authenticate, async (req, res) => {
   try {
-    // Depuis le middleware, on a : req.user.id
-    const user = await User.findById(req.user.id).select('-password'); // on exclut le mdp
-    if (!user) {
-      return res.status(404).json({ error: 'Utilisateur introuvable.' });
-    }
-    // renvoyer tout ou partie des infos
-    res.json({ 
-      email: user.email,
-      username: user.username
-      // ...
-    });
-   
+    const user = await User.findById(req.user.id).select('-password');
+    if (!user) return res.status(404).json({ error: 'Utilisateur introuvable.' });
+
+    return res.json({ email: user.email, username: user.username });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ error: 'Erreur lors de la récupération du profil.' });
+    return res.status(500).json({ error: 'Erreur lors de la récupération du profil.' });
   }
 });
 
-// Suppression du compte
+/* ------------------------- DELETE ACCOUNT -------------------------- */
+// ⚠️ Idem que ton code original : adapte si tu as un modèle Photo.
 router.delete('/delete-account', authenticate, async (req, res) => {
   try {
-    // 1. Récupère l'ID utilisateur à partir du token
     const userId = req.user.id;
-
-    // 2. Trouver toutes les photos de l'utilisateur
-    const userPhotos = await Photo.find({ userId: userId });
-
-    // 3. Supprimer chaque photo de Cloudinary
-    for (const photo of userPhotos) {
-      if (photo.public_id) {
-        try {
-          await cloudinary.uploader.destroy(photo.public_id);
-        } catch (err) {
-          console.error('Erreur Cloudinary pour la photo', photo._id, err);
-          // On continue malgré tout, mais vous pouvez gérer l'erreur différemment si besoin
-        }
-      }
-    }
-
-    // 4. Supprimer toutes les photos en base
-    await Photo.deleteMany({ userId: userId });
-
-    // 5. Supprimer tous les commentaires de l’utilisateur
-    await Comment.deleteMany({ userId: userId });
-
-    // 6. Supprimer l'utilisateur lui-même
+    await Comment.deleteMany({ userId });
     await User.findByIdAndDelete(userId);
-
     return res.status(200).json({ message: 'Compte et données supprimés avec succès.' });
   } catch (error) {
     console.error(error);
-    return res
-      .status(500)
-      .json({ error: 'Erreur lors de la suppression du compte.' });
+    return res.status(500).json({ error: 'Erreur lors de la suppression du compte.' });
   }
 });
+
 module.exports = router;

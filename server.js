@@ -1,29 +1,75 @@
+// backend/server.js
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const bodyParser = require('body-parser');
+const helmet = require('helmet'); // ⬅️ AJOUT
+const cookieParser = require('cookie-parser');
 
 const authRoutes = require('./routes/authRoutes');
 const commentRoutes = require('./routes/commentRoutes');
 const contactRoutes = require("./routes/contactRoutes");
 const storyRoutes = require('./routes/storyRoutes');
 const nouvelleRoutes = require('./routes/nouvelleRoutes');
-
+const { apiLimiter } = require('./middleware/rateLimiters.js');
+const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 dotenv.config();
 
 const app = express();
 
-
 // Vérification des variables d'environnement essentielles
-if (!process.env.MONGO_URI || !process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
-  console.error('Veuillez configurer les variables d\'environnement nécessaires dans le fichier .env');
+if (
+  !process.env.MONGO_URI ||
+  !process.env.CLOUDINARY_CLOUD_NAME ||
+  !process.env.CLOUDINARY_API_KEY ||
+  !process.env.CLOUDINARY_API_SECRET
+) {
+  console.error("Veuillez configurer les variables d'environnement nécessaires dans le fichier .env");
   process.exit(1);
 }
 
 // Middlewares
-app.use(cors());
+app.use(cors({
+  origin: allowedOrigins.length ? allowedOrigins : false,
+  methods: ['POST','GET','PUT','PATCH','DELETE','OPTIONS'],
+  allowedHeaders: ['Content-Type', 'X-CSRF-Token'],
+  credentials: true,
+}));               // garde CORS simple (tu peux le restreindre plus tard)
+app.use(cookieParser());
 app.use(bodyParser.json());
+app.set('trust proxy', 1);            // si reverse proxy
+app.use('/api', apiLimiter);          // limite globale
+// Helmet de base (sans CSP en dev, CORP assoupli pour images cross-origin)
+app.use(helmet({
+  contentSecurityPolicy: false,
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+}));
+
+// En production, on renforce avec une CSP + HSTS
+if (process.env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1); // utile derrière un proxy (Render/NGINX)
+
+  // Force HTTPS après 1re visite (~180 jours)
+  app.use(helmet.hsts({ maxAge: 15552000 }));
+
+  // Content-Security-Policy compatible TinyMCE Cloud
+  app.use(helmet.contentSecurityPolicy({
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc:  ["'self'", "https://cdn.tiny.cloud"],
+      connectSrc: ["'self'", "https://cdn.tiny.cloud", "https://api.tiny.cloud"],
+      imgSrc:     ["'self'", "data:", "blob:", "https:"],
+      styleSrc:   ["'self'", "'unsafe-inline'"], // TinyMCE injecte des styles inline
+      objectSrc:  ["'none'"],
+      baseUri:    ["'self'"],
+      frameAncestors: ["'none'"],
+      // upgradeInsecureRequests: [] // active si 100% HTTPS partout
+    },
+  }));
+
+  app.use(helmet.referrerPolicy({ policy: 'strict-origin-when-cross-origin' }));
+}
 
 // Routes API
 app.use('/api/auth', authRoutes);
@@ -31,7 +77,6 @@ app.use('/api/comments', commentRoutes);
 app.use("/api", contactRoutes);
 app.use('/api/stories', storyRoutes);
 app.use('/api/nouvelles', nouvelleRoutes);
-
 
 
 // MongoDB Connection
