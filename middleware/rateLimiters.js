@@ -104,6 +104,8 @@ const uploadLimiter = rateLimit({
   message: { error: "Trop d'uploads, réessayez bientôt." },
 });
 
+const base = (opts) => rateLimit({ windowMs: 15 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false, ...opts });
+
 module.exports = {
   apiLimiter,
   loginLimiter,
@@ -115,4 +117,5 @@ module.exports = {
   contactLimiter,
   contactEmailLimiter,
   uploadLimiter,
+  resetLimiter: base({ max: 10 })
 };

@@ -5,6 +5,7 @@ const cors = require('cors');
 const dotenv = require('dotenv');
 const bodyParser = require('body-parser');
 const helmet = require('helmet'); // ⬅️ AJOUT
+const cookieParser = require('cookie-parser');
 
 const authRoutes = require('./routes/authRoutes');
 const commentRoutes = require('./routes/commentRoutes');
@@ -32,8 +33,10 @@ if (
 app.use(cors({
   origin: allowedOrigins.length ? allowedOrigins : false,
   methods: ['POST','GET','PUT','PATCH','DELETE','OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'X-CSRF-Token'],
+  credentials: true,
 }));               // garde CORS simple (tu peux le restreindre plus tard)
+app.use(cookieParser());
 app.use(bodyParser.json());
 app.set('trust proxy', 1);            // si reverse proxy
 app.use('/api', apiLimiter);          // limite globale

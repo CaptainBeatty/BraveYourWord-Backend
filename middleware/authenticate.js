@@ -1,27 +1,27 @@
+// middleware/authenticate.js (exemple)
 const jwt = require('jsonwebtoken');
+const User = require('../models/User');
 
-// Middleware pour authentifier les requêtes via JWT
-const authenticate = (req, res, next) => {
-  const authHeader = req.headers.authorization; // Récupérer l'en-tête Authorization
-  if (!authHeader) {
-    return res.status(401).json({ error: 'Accès non autorisé : Aucun token fourni' });
-  }
-
-  const token = authHeader.split(' ')[1]; // Extraire le token après "Bearer"
-  if (!token) {
-    return res.status(401).json({ error: 'Token manquant dans l\'en-tête' });
-  }
-
+module.exports = async function authenticate(req, res, next) {
   try {
-    // Vérifier et décoder le token
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret_key');
-    req.user = decoded;
-    req.user._id = decoded.id;
-    next(); // Continuer avec la requête
-  } catch (err) {
-    console.error('Erreur de validation du token:', err);
-    return res.status(403).json({ error: 'Token invalide ou expiré' });
+    const token = req.cookies?.access_token || null;
+    if (!token) return res.status(401).json({ error: 'Non autorisé' });
+
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    const user = await User.findById(payload.id).select('passwordChangedAt');
+    if (!user) return res.status(401).json({ error: 'Non autorisé' });
+
+    if (user.passwordChangedAt) {
+      const iatMs = (payload.iat || 0) * 1000;
+      if (iatMs < new Date(user.passwordChangedAt).getTime()) {
+        return res.status(401).json({ error: 'Session invalide. Veuillez vous reconnecter.' });
+      }
+    }
+
+    req.user = { id: payload.id, email: payload.email };
+    next();
+  } catch (e) {
+    console.error('[auth error]', e);
+    return res.status(401).json({ error: 'Non autorisé' });
   }
 };
-
-module.exports = authenticate;
